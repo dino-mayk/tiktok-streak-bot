@@ -39,6 +39,11 @@ public class StreakBot {
     static final int LOGIN_TIMEOUT_MIN = 5;
     static final int CHAT_SEARCH_TIMEOUT_SEC = 5;
 
+    static final List<String> LOGIN_PHRASES = List.of(
+            "войти в tiktok", "войдите в tiktok", "log in to tiktok",
+            "продолжить с google", "continue with google",
+            "использовать телефон", "use phone / email / username");
+
     static final Set<String> RECIPIENTS = new LinkedHashSet<>();
     static final Set<String> SKIPPED = new LinkedHashSet<>();
 
@@ -386,7 +391,7 @@ public class StreakBot {
                 exitCode = 1;
                 if (background) {
                     markLoginFailure();
-                    notifyUser("Не выполнен вход в TikTok.");
+                    notifyUser(e.getMessage());
                 }
                 return;
             } catch (Exception e) {
@@ -468,6 +473,16 @@ public class StreakBot {
         }
     }
 
+    static boolean anySentToday() throws IOException {
+        String today = LocalDate.now().toString();
+        for (Map.Entry<String, String> entry : loadState().entrySet()) {
+            if (today.equals(entry.getValue()) && RECIPIENTS.contains(entry.getKey())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static List<String> skippedToday() throws IOException {
         String mark = "skip " + LocalDate.now();
         List<String> result = new ArrayList<>();
@@ -517,8 +532,40 @@ public class StreakBot {
         return driver.manage().getCookieNamed(SESSION_COOKIE) != null;
     }
 
-    static boolean isLoggedIn(WebDriver driver) {
-        return hasSession(driver) && !driver.getCurrentUrl().contains("/login");
+    static boolean looksLoggedOut(WebDriver driver) {
+        try {
+            By loginUi = By.cssSelector("[data-e2e='top-login-button'], [data-e2e='login-modal'], #login-modal");
+            for (WebElement element : driver.findElements(loginUi)) {
+                if (element.isDisplayed()) {
+                    return true;
+                }
+            }
+            String text = driver.findElement(By.tagName("body")).getText().toLowerCase(Locale.ROOT);
+            for (String phrase : LOGIN_PHRASES) {
+                if (text.contains(phrase)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    static boolean showsLoginScreen(WebDriver driver, int seconds) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + seconds * 1000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (looksLoggedOut(driver)) {
+                return true;
+            }
+            Thread.sleep(500);
+        }
+        return false;
+    }
+
+    static boolean isLoggedIn(WebDriver driver) throws InterruptedException {
+        return hasSession(driver)
+                && !driver.getCurrentUrl().contains("/login")
+                && !showsLoginScreen(driver, 4);
     }
 
     static void ensureLoggedIn(WebDriver driver, boolean interactive) throws InterruptedException {
@@ -532,12 +579,16 @@ public class StreakBot {
 
         System.out.println("Вход не выполнен. Войдите в аккаунт в открывшемся окне, на это есть "
                 + LOGIN_TIMEOUT_MIN + " мин.");
+        waitForLogin(driver);
+    }
+
+    static void waitForLogin(WebDriver driver) throws InterruptedException {
         driver.get(LOGIN_URL);
 
         long deadline = System.currentTimeMillis() + LOGIN_TIMEOUT_MIN * 60_000L;
         try {
             while (System.currentTimeMillis() < deadline) {
-                if (hasSession(driver)) {
+                if (hasSession(driver) && !driver.getCurrentUrl().contains("/login")) {
                     Thread.sleep(3000);
                     System.out.println("Вход выполнен.");
                     driver.get(MESSAGES_URL);
@@ -560,24 +611,60 @@ public class StreakBot {
             driver.get(MESSAGES_URL);
             ensureLoggedIn(driver, interactive);
 
-            for (String friend : friends) {
-                try {
-                    sendTo(driver, wait, friend);
-                    markSent(friend);
-                    System.out.println("Отправлено: " + friend);
-                } catch (ChatNotFoundException e) {
-                    SKIPPED.add(friend);
-                    markSkipped(friend);
-                    System.err.println("Пропускаю " + friend + ": " + e.getMessage());
-                    continue;
-                } catch (Exception e) {
-                    System.err.println("Не удалось отправить " + friend + ": " + firstLine(e.getMessage()));
-                    printVisibleText(driver);
+            List<String> notFound;
+            try {
+                notFound = sendBatch(driver, wait, friends);
+            } catch (NotLoggedInException e) {
+                if (!interactive) {
+                    throw e;
                 }
+                System.out.println(e.getMessage() + " Войдите в аккаунт в открывшемся окне.");
+                waitForLogin(driver);
+                List<String> remaining = new ArrayList<>(friends);
+                remaining.retainAll(pending());
+                notFound = sendBatch(driver, wait, remaining);
+            }
+
+            if (!notFound.isEmpty() && notFound.size() == friends.size() && !anySentToday()) {
+                if (!interactive) {
+                    throw new NotLoggedInException(
+                            "Не найден ни один чат: похоже, вход не выполнен или имена указаны неверно.");
+                }
+                System.out.println("Не найден ни один чат. Возможно, сессия устарела: войдите в аккаунт в окне Chrome.");
+                waitForLogin(driver);
+                notFound = sendBatch(driver, wait, notFound);
+            }
+
+            for (String friend : notFound) {
+                SKIPPED.add(friend);
+                markSkipped(friend);
+                System.err.println("Пропускаю " + friend);
             }
         } finally {
             driver.quit();
         }
+    }
+
+    static List<String> sendBatch(ChromeDriver driver, WebDriverWait wait, List<String> friends) {
+        List<String> notFound = new ArrayList<>();
+        for (String friend : friends) {
+            try {
+                sendTo(driver, wait, friend);
+                markSent(friend);
+                System.out.println("Отправлено: " + friend);
+            } catch (ChatNotFoundException e) {
+                notFound.add(friend);
+                System.err.println("Чат не найден: " + friend + " (" + e.getMessage() + ")");
+                if (looksLoggedOut(driver)) {
+                    printVisibleText(driver);
+                    throw new NotLoggedInException("Вход в TikTok не выполнен: на странице окно входа.");
+                }
+            } catch (Exception e) {
+                System.err.println("Не удалось отправить " + friend + ": " + firstLine(e.getMessage()));
+                printVisibleText(driver);
+            }
+        }
+        return notFound;
     }
 
     static String firstLine(String text) {
